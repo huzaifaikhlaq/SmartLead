@@ -1,0 +1,1 @@
+"""SmartLead backend entry point."""

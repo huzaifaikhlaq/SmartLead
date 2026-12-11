@@ -1,0 +1,7 @@
+# Phase 1: Web Scraping Foundation
+requests>=2.32.0
+beautifulsoup4>=4.12.0
+python-dotenv>=1.0.0
+
+# Testing
+pytest>=8.0.0
