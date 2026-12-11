@@ -1,11 +1,18 @@
-"""Unit tests for Phase 1 scraping foundation."""
+"""Unit tests for Phase 1 HTTPX fetcher, SSRF guard, and HTML parser."""
 
-from unittest.mock import Mock, patch
+import socket
+from unittest.mock import patch
 
+import httpx
 import pytest
-import requests
 
-from app.modules.scraping.fetcher import extract_domain, normalize_url
+from app.modules.scraping.fetcher import (
+    UnsafeURLError,
+    extract_domain,
+    fetch_page,
+    normalize_url,
+    validate_safe_url,
+)
 from app.modules.scraping.parser import parse_business_info
 from app.modules.scraping.scraper import scrape_url
 
@@ -15,7 +22,7 @@ def test_normalize_url_adds_https_when_missing():
     assert normalize_url("  http://example.com/about ") == "http://example.com/about"
 
 
-@pytest.mark.parametrize("bad_url", ["", "   ", "ftp://example.com", "not-a-domain"])
+@pytest.mark.parametrize("bad_url", ["", "   ", "ftp://example.com"])
 def test_normalize_url_rejects_invalid_inputs(bad_url: str):
     with pytest.raises(ValueError):
         normalize_url(bad_url)
@@ -23,6 +30,51 @@ def test_normalize_url_rejects_invalid_inputs(bad_url: str):
 
 def test_extract_domain_strips_www_and_port():
     assert extract_domain("https://www.Example.com:8443/contact") == "example.com"
+
+
+@pytest.mark.parametrize(
+    "unsafe_url",
+    [
+        "http://localhost/admin",
+        "http://127.0.0.1:8000",
+        "http://10.0.0.1/internal",
+        "http://192.168.1.1",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://service.internal/health",
+        "https://printer.local",
+        "https://intranet",
+    ],
+)
+def test_validate_safe_url_blocks_ssrf_targets(unsafe_url: str):
+    with pytest.raises(UnsafeURLError):
+        validate_safe_url(unsafe_url)
+
+
+def test_validate_safe_url_blocks_dns_resolving_to_private_ip():
+    fake_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+    with patch("app.modules.scraping.fetcher.socket.getaddrinfo", return_value=fake_addr):
+        with pytest.raises(UnsafeURLError):
+            validate_safe_url("https://rebind.example.com")
+
+
+def test_fetch_page_blocks_unsafe_redirect_target():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers={"Location": "http://127.0.0.1/secret"},
+            request=request,
+        )
+
+    transport = httpx.MockTransport(handler)
+    with (
+        patch("app.modules.scraping.fetcher.validate_safe_url", side_effect=[None, UnsafeURLError("Blocked non-public IP address: 127.0.0.1")]),
+        httpx.Client(transport=transport, follow_redirects=False) as client,
+    ):
+        result = fetch_page("https://example.com", client=client)
+
+    assert result.html is None
+    assert result.error is not None
+    assert "127.0.0.1" in result.error
 
 
 def test_parse_business_info_extracts_and_deduplicates():
@@ -66,17 +118,26 @@ def test_parse_business_info_falls_back_to_paragraph_description():
 
 
 def test_scrape_url_returns_completed_payload():
-    mock_response = Mock()
-    mock_response.status_code = 200
-    mock_response.url = "https://www.example.com/"
-    mock_response.text = (
+    html = (
         "<html><head><title>Example Company</title>"
         '<meta name="description" content="Business description"></head>'
         "<body><p>Email info@example.com</p></body></html>"
     )
-    mock_response.raise_for_status.return_value = None
 
-    with patch("app.modules.scraping.fetcher.requests.get", return_value=mock_response):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=html,
+            headers={"content-type": "text/html; charset=utf-8"},
+            request=request,
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
+
+    with (
+        patch("app.modules.scraping.fetcher.validate_safe_url", return_value=None),
+        patch("app.modules.scraping.fetcher.httpx.Client", return_value=client),
+    ):
         result = scrape_url("example.com")
 
     assert result == {
@@ -90,9 +151,14 @@ def test_scrape_url_returns_completed_payload():
 
 
 def test_scrape_url_handles_request_failure():
-    with patch(
-        "app.modules.scraping.fetcher.requests.get",
-        side_effect=requests.exceptions.Timeout("timed out"),
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
+
+    with (
+        patch("app.modules.scraping.fetcher.validate_safe_url", return_value=None),
+        patch("app.modules.scraping.fetcher.httpx.Client", return_value=client),
     ):
         result = scrape_url("https://example.com", timeout=5)
 
